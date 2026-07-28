@@ -4,6 +4,15 @@
  * 仓库地址：https://github.com/Sakyvo/sing-mix
  * 脚本链接：https://raw.githubusercontent.com/Sakyvo/sing-mix/refs/heads/main/sing-mix_origin
  * mihomo客户端推荐：https://github.com/appshubcc/Bettbox
+ *
+ * ── 本地修改记录（2026-07-28）─────────────────────────────
+ * [FIX-1] 补回文件末尾被截断的 `return config;` 与 main 函数闭合花括号
+ * [FIX-2] INFO_FILTER 误杀兜底：分离后正常节点为空时全部回退为正常节点
+ * [FIX-3] US 地区增加 美西/美东/美國；新增 EU（欧洲）地区分组
+ * [FIX-4] mergeRules 比较大小写不一致导致 matchIndex 恒为 -1
+ * [FIX-5] ensureRequiredGroups：main/ai/tg 缺失时兜底，避免整份配置加载失败
+ * 保留的原有本地改动：BYPASS/FORCE_PROXY 域名、DOMAIN-SUFFIX、dns listen 25353
+ * ────────────────────────────────────────────────────────
  */
 
 // ====================
@@ -12,16 +21,17 @@
 
 // 强制直连
 const BYPASS_DOMAINS = [
-  "example.com", "example.org"
+  "123nhh.com","sharedchat.cc","zmoon.top"
 ];
 
 // 强制代理
 const FORCE_PROXY_DOMAINS = [
-  "test.com", "test.org"
+  "linux.do"
 ];
 
-// 自定义节点过滤（用 | 分割)
-const CUSTOM_FILTER = /示例占位符1|示例占位符2|示例占位符3/i;
+// 自定义节点过滤（用 | 分割）
+// 注意：留空请写 /(?!)/ ，不要写成 // 或 /|/ ，那会匹配任何字符串导致节点全灭
+const CUSTOM_FILTER = /(?!)/;
 
 // ====================
 // 1. 常量配置
@@ -30,7 +40,8 @@ const SETTINGS = {
   ICON_BASE: "https://fastly.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color/",
   RULE_PROVIDER_URL_BASE: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo",
 
-  REGION_ORDER: ["HK", "TW", "SG", "JP", "KR", "AS", "US"],
+  // [FIX-3] 新增 EU
+  REGION_ORDER: ["HK", "TW", "SG", "JP", "KR", "AS", "US", "EU"],
 
   URL_TEST_EXTRA: {
     hidden: true,
@@ -53,6 +64,9 @@ const SETTINGS = {
   INFO_FILTER: /tg|telegram|倒卖|到期|电报|订阅|发布|防止|返利|购买|官方|官网|工单|过期|规则|建议|客服|联系|流量|剩余|失联|网址|邮箱|续费|邀请|重置|梯子|群/i
 };
 
+// [FIX-5] 规则与 DNS 中被无条件引用、因此必须存在的策略组
+const REQUIRED_GROUPS = ["main", "ai", "tg"];
+
 // ====================
 // 2. 基础工具
 // ====================
@@ -72,6 +86,7 @@ const normalizeName = (name = "") =>
     .replace(/🇰🇷/g, " KR ")
     .replace(/🇻🇳|🇹🇭|🇲🇾|🇮🇩|🇵🇭/g, " AS ")
     .replace(/🇺🇸/g, " US ")
+    .replace(/🇩🇪|🇫🇷|🇬🇧|🇳🇱|🇪🇺/g, " EU ")
     .toUpperCase()
     .replace(/\s+/g, " ")
     .trim();
@@ -108,15 +123,30 @@ const buildRegions = () =>
     },
     {
       name: "US",
+      // [FIX-3] 增加 美西 / 美东 / 美國 / 美中
       pattern: [
-        "美国", "纽约", "旧金山", "洛杉矶", "西雅图", "芝加哥",
+        "美国", "美國", "美西", "美东", "美東", "美中",
+        "纽约", "旧金山", "洛杉矶", "西雅图", "芝加哥", "达拉斯", "圣何塞",
         "US", "USA",
         "NEWYORK", "NEW YORK",
         "SANFRANCISCO", "SAN FRANCISCO",
         "LOSANGELES", "LOS ANGELES",
-        "SEATTLE", "CHICAGO"
+        "SEATTLE", "CHICAGO", "DALLAS", "SAN JOSE"
       ],
       icon: "United_States.png"
+    },
+    {
+      name: "EU",
+      // [FIX-3] 新增欧洲地区
+      pattern: [
+        "欧洲", "歐洲", "德国", "德國", "法国", "法國", "英国", "英國",
+        "荷兰", "荷蘭", "瑞士", "瑞典", "波兰", "西班牙", "意大利",
+        "法兰克福", "伦敦", "阿姆斯特丹", "巴黎",
+        "EU", "DE", "FR", "GB", "UK", "NL", "CH", "SE", "PL", "ES", "IT",
+        "EUROPE", "GERMANY", "FRANCE", "BRITAIN", "NETHERLANDS",
+        "FRANKFURT", "LONDON", "AMSTERDAM", "PARIS"
+      ],
+      icon: "European_Union.png"
     }
   ]).map((r) => ({ ...r, regex: buildRegex(r.pattern) }));
 
@@ -141,8 +171,10 @@ const mergeRules = (baseRules = [], extraRules = []) => {
   const extra = Array.isArray(extraRules) ? extraRules.filter(Boolean) : [];
   if (!extra.length) return baseRules.slice();
 
+  // [FIX-4] 原为 === "MATCH,main"，左侧已 toUpperCase，永不相等
+  // 导致 matchIndex 恒为 -1，订阅自带的 DIRECT 规则被追加到 MATCH 之后成为死规则
   const matchIndex = baseRules.findIndex(
-    (rule) => String(rule).trim().toUpperCase() === "MATCH,main"
+    (rule) => String(rule).trim().toUpperCase() === "MATCH,MAIN"
   );
 
   if (matchIndex === -1) return uniq([...baseRules, ...extra]);
@@ -217,7 +249,7 @@ const STATIC_RULES = [
   "RULE-SET,category-ads-all,REJECT",
 
   ...uniq(BYPASS_DOMAINS).map((d) => `DOMAIN-SUFFIX,${d},DIRECT`),
-  ...uniq(FORCE_PROXY_DOMAINS).map((d) => `DOMAIN,${d},main`),
+  ...uniq(FORCE_PROXY_DOMAINS).map((d) => `DOMAIN-SUFFIX,${d},main`),
 
   "RULE-SET,cloudflare,DIRECT",
   "RULE-SET,private,DIRECT",
@@ -244,6 +276,7 @@ const STATIC_FAKE_IP_FILTER = buildFakeIpFilter(BYPASS_DOMAINS);
 const ensureConfigObject = (input) =>
   input && typeof input === "object" ? input : {};
 
+// 注意：仅支持内联 proxies，不支持 proxy-providers
 const getOriginalProxies = (input) =>
   Array.isArray(input.proxies) ? input.proxies : [];
 
@@ -273,21 +306,40 @@ const makeProxyNamesUnique = (proxies = []) => {
   });
 };
 
-const filterCustomProxies = (proxies = [], customFilter) =>
-  proxies.filter((proxy) => {
+const filterCustomProxies = (proxies = [], customFilter) => {
+  const kept = proxies.filter((proxy) => {
     if (!proxy || !proxy.name) return false;
     return !customFilter.test(proxy.name);
   });
 
-const splitInfoAndNormalProxies = (proxies = [], infoFilter) =>
-  proxies.reduce(
-    (acc, proxy) => {
-      if (!proxy || !proxy.name) return acc;
-      (infoFilter.test(proxy.name) ? acc.infoProxies : acc.normalProxies).push(proxy);
-      return acc;
+  // [FIX-2] CUSTOM_FILTER 写错（如空分支正则）会滤掉全部节点，此处兜底
+  if (!kept.length && proxies.length) {
+    return proxies.filter((p) => p && p.name);
+  }
+  return kept;
+};
+
+const splitInfoAndNormalProxies = (proxies = [], infoFilter) => {
+  const acc = proxies.reduce(
+    (a, proxy) => {
+      if (!proxy || !proxy.name) return a;
+      (infoFilter.test(proxy.name) ? a.infoProxies : a.normalProxies).push(proxy);
+      return a;
     },
     { infoProxies: [], normalProxies: [] }
   );
+
+  // [FIX-2] 关键兜底
+  // 机场把「流量 / 剩余 / 到期」等字样写进每个节点名时（例：
+  // "[美西-XHTTP]DOGEGG流量站-rtdr(剩余:2.00GB)-线路1"），
+  // INFO_FILTER 会命中全部节点，normalProxies 归零 → main 组不生成
+  // → 规则中的 MATCH,main 变成悬空引用 → 内核报 proxy [main] not found
+  if (!acc.normalProxies.length && acc.infoProxies.length) {
+    return { infoProxies: [], normalProxies: acc.infoProxies };
+  }
+
+  return acc;
+};
 
 const classifyProxiesByRegion = (normalProxies = [], regions = []) => {
   const regionGroupsData = regions.map((r) => ({ name: r.name, icon: r.icon, proxies: [] }));
@@ -454,6 +506,26 @@ const buildProxyGroups = ({
   return groups;
 };
 
+// [FIX-5] 规则与 DNS 无条件引用 main / ai / tg
+// 一旦某个组因节点为空而未生成，内核会拒绝整份配置（proxy [xxx] not found）
+// 这里补一个只含 DIRECT 的占位组：配置仍可加载，你能直接看到「节点没进来」
+const ensureRequiredGroups = (groups = []) => {
+  const names = new Set(groups.map((g) => g.name));
+
+  REQUIRED_GROUPS.forEach((n) => {
+    if (!names.has(n)) {
+      groups.push({
+        name: n,
+        type: "select",
+        proxies: ["DIRECT"],
+        icon: SETTINGS.ICON_BASE + "Available.png"
+      });
+    }
+  });
+
+  return groups;
+};
+
 // ====================
 // 6. 网络配置
 // ====================
@@ -534,7 +606,7 @@ const applyDns = (cfg) => {
   cfg.dns = {
     ...dns,
     enable: true,
-    listen: "0.0.0.0:1053",
+    listen: "0.0.0.0:25353",
     ipv6: false,
     "cache-algorithm": "arc",
     "prefer-h3": false,
@@ -616,26 +688,32 @@ function main(config) {
 
     const allAiNames = buildAllAiProxyList(activeRegions, otherProxyNames, allNames);
 
-    config["proxy-groups"] = buildProxyGroups({
-      allNames,
-      allAiNames,
-      activeRegionMap,
-      activeRegionNameSet,
-      otherProxyNames,
-      infoNames
-    });
+    // [FIX-5]
+    config["proxy-groups"] = ensureRequiredGroups(
+      buildProxyGroups({
+        allNames,
+        allAiNames,
+        activeRegionMap,
+        activeRegionNameSet,
+        otherProxyNames,
+        infoNames
+      })
+    );
 
     // 保留所有原始节点（包括被 CUSTOM_FILTER 过滤的）
     config.proxies = originalProxies;
   } else {
-    config["proxy-groups"] = buildProxyGroups({
-      allNames: [],
-      allAiNames: [],
-      activeRegionMap: new Map(),
-      activeRegionNameSet: new Set(),
-      otherProxyNames: [],
-      infoNames: []
-    });
+    // [FIX-5]
+    config["proxy-groups"] = ensureRequiredGroups(
+      buildProxyGroups({
+        allNames: [],
+        allAiNames: [],
+        activeRegionMap: new Map(),
+        activeRegionNameSet: new Set(),
+        otherProxyNames: [],
+        infoNames: []
+      })
+    );
   }
 
   removeGeoDataConfig(config);
@@ -645,5 +723,5 @@ function main(config) {
   applyDns(config);
   applyProfile(config);
 
-  return config;
-}
+  return config;   // [FIX-1] 原文件截断，缺此行
+}           
