@@ -650,7 +650,7 @@ const applyRuntime = (cfg) => {
 // ====================
 // 7. 主流程
 // ====================
-function main(config) {
+function singMixBaseMain(config) {
   config = ensureConfigObject(config);
 
   const originalProxies = getOriginalProxies(config);
@@ -724,4 +724,100 @@ function main(config) {
   applyProfile(config);
 
   return config;   // [FIX-1] 原文件截断，缺此行
-}           
+}
+
+// Restore subscription groups required by dialer-proxy after sing-mix rebuilds groups.
+// No network or filesystem operations. Works with the client's main(config) API.
+function main(input) {
+  const config = input && typeof input === "object" ? input : {};
+  const copy = (value) => JSON.parse(JSON.stringify(value));
+  const originalGroups = copy(config["proxy-groups"] || []);
+  const nodes = config.proxies || [];
+  const providers = config["proxy-providers"] || {};
+  const roots = [];
+  const addRef = (object, key) => {
+    if (object && typeof object[key] === "string" && object[key]) {
+      roots.push({ object, key, name: object[key] });
+    }
+  };
+  for (const node of nodes) addRef(node, "dialer-proxy");
+  for (const provider of Object.values(providers)) {
+    addRef(provider.override, "dialer-proxy");
+    addRef(provider, "proxy");
+  }
+  if (!roots.length) return singMixBaseMain(config);
+  if (!nodes.length) {
+    throw new Error("Chain repair: provider-only subscriptions require inline proxies first.");
+  }
+
+  const builtins = new Set(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]);
+  const original = new Map();
+  for (const item of [...nodes, ...originalGroups]) {
+    if (!item || typeof item.name !== "string" || !item.name || builtins.has(item.name) || original.has(item.name)) {
+      throw new Error("Chain repair: duplicate or invalid original proxy/group names; resolve them first.");
+    }
+    original.set(item.name, item);
+  }
+  const groupNames = new Set(originalGroups.map(g => g.name));
+  const neededGroups = new Set();
+  const visited = new Set();
+  const visiting = new Set();
+  function visit(name) {
+    if (builtins.has(name)) return;
+    if (visiting.has(name)) throw new Error("Chain repair: original proxy chain contains a cycle.");
+    if (visited.has(name)) return;
+    const item = original.get(name);
+    if (!item) {
+      throw new Error("Chain repair: an upstream proxy/group is missing from the original subscription.");
+    }
+    visiting.add(name);
+    if (groupNames.has(name)) {
+      neededGroups.add(name);
+      // Dynamic membership cannot be safely inferred without provider contents.
+      if (item["include-all"] || item["include-all-proxies"] || item["include-all-providers"]) {
+        throw new Error("Chain repair: upstream groups with include-all require explicit members/use first.");
+      }
+      for (const member of item.proxies || []) visit(member);
+      for (const providerName of item.use || []) {
+        if (!Object.prototype.hasOwnProperty.call(providers, providerName)) {
+          throw new Error("Chain repair: an upstream group's provider is missing.");
+        }
+        const provider = providers[providerName];
+        if (provider.override && provider.override["dialer-proxy"]) visit(provider.override["dialer-proxy"]);
+        if (provider.proxy) visit(provider.proxy);
+      }
+    }
+    if (item["dialer-proxy"]) visit(item["dialer-proxy"]);
+    visiting.delete(name);
+    visited.add(name);
+  }
+  roots.forEach(ref => visit(ref.name));
+
+  const result = singMixBaseMain(config);
+  const generated = result["proxy-groups"] || [];
+  const outputNodes = result.proxies || [];
+  const nodeNames = new Set(outputNodes.map(p => p.name));
+  const used = new Set([...builtins, ...nodeNames, ...generated.map(g => g.name)]);
+  // A generated group colliding with a node is unsafe independently of this repair.
+  if (generated.some(g => nodeNames.has(g.name))) {
+    throw new Error("Chain repair: a generated group conflicts with a node name; rename the node first.");
+  }
+  const aliases = new Map();
+  for (const name of neededGroups) {
+    let alias = name;
+    let suffix = 1;
+    while (used.has(alias)) alias = `__chain_${name}_${suffix++}`;
+    aliases.set(name, alias);
+    used.add(alias);
+  }
+  const translate = name => aliases.get(name) || name;
+  const restored = originalGroups.filter(g => neededGroups.has(g.name)).map(g => {
+    g.name = translate(g.name);
+    if (Array.isArray(g.proxies)) g.proxies = g.proxies.map(translate);
+    if (g["dialer-proxy"]) g["dialer-proxy"] = translate(g["dialer-proxy"]);
+    return g;
+  });
+  for (const ref of roots) ref.object[ref.key] = translate(ref.name);
+  result["proxy-groups"] = [...generated, ...restored];
+  return result;
+}
