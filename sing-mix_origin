@@ -33,6 +33,13 @@ const FORCE_PROXY_DOMAINS = [
 // 注意：留空请写 /(?!)/ ，不要写成 // 或 /|/ ，那会匹配任何字符串导致节点全灭
 const CUSTOM_FILTER = /(?!)/;
 
+// 链式订阅的显示方式（只影响分组，不添加/删除节点的 dialer-proxy）：
+// "mixed"：前置 + 落地 + 独立节点（默认）；All/地区组包含落地及独立节点。
+// "landing"：前置 + 落地；All/地区组只包含最终落地出口。
+// "classic"：原来的 All/地区混合布局，仍保留前置依赖组。
+// 没有链式节点的普通订阅继续沿用原布局。
+const CHAIN_LAYOUT = "mixed";
+
 // ====================
 // 1. 常量配置
 // ====================
@@ -650,7 +657,7 @@ const applyRuntime = (cfg) => {
 // ====================
 // 7. 主流程
 // ====================
-function singMixBaseMain(config) {
+function singMixBaseMain(config, routingProxies) {
   config = ensureConfigObject(config);
 
   const originalProxies = getOriginalProxies(config);
@@ -667,7 +674,7 @@ function singMixBaseMain(config) {
     makeProxyNamesUnique(originalProxies);
 
     // 1. 先用 CUSTOM_FILTER 过滤掉不想要的节点
-    const filteredProxies = filterCustomProxies(originalProxies, CUSTOM_FILTER);
+    const filteredProxies = filterCustomProxies(routingProxies || originalProxies, CUSTOM_FILTER);
 
     // 2. 再用 INFO_FILTER 分离信息节点和正常节点
     const { infoProxies, normalProxies } = splitInfoAndNormalProxies(
@@ -793,7 +800,23 @@ function main(input) {
   }
   roots.forEach(ref => visit(ref.name));
 
-  const result = singMixBaseMain(config);
+  // Only terminal chained nodes are exits. Intermediate hops remain available to
+  // the original front selectors, but must not enter exit auto-test/region groups.
+  // DIRECT dialers alone are ordinary nodes, not a front/landing subscription.
+  const chainedNodes = nodes.filter(p => p["dialer-proxy"] && !builtins.has(p["dialer-proxy"]));
+  const isTransport = p => !["direct", "reject", "reject-drop", "pass", "compatible"].includes(String(p.type).toLowerCase());
+  const landingNodes = chainedNodes.filter(p => !visited.has(p.name) && isTransport(p));
+  if (!["mixed", "landing", "classic"].includes(CHAIN_LAYOUT)) {
+    throw new Error("Chain repair: CHAIN_LAYOUT must be mixed, landing or classic.");
+  }
+  const chainLayout = chainedNodes.length > 0 && CHAIN_LAYOUT !== "classic";
+  const independentNodes = nodes.filter(p => !visited.has(p.name) && isTransport(p) &&
+    (!p["dialer-proxy"] || p["dialer-proxy"] === "DIRECT"));
+  if (chainLayout && !landingNodes.length) {
+    throw new Error("Chain repair: no terminal landing nodes are available.");
+  }
+  const routingNodes = CHAIN_LAYOUT === "mixed" ? [...landingNodes, ...independentNodes] : landingNodes;
+  const result = singMixBaseMain(config, chainLayout ? routingNodes : undefined);
   const generated = result["proxy-groups"] || [];
   const outputNodes = result.proxies || [];
   const nodeNames = new Set(outputNodes.map(p => p.name));
@@ -818,6 +841,47 @@ function main(input) {
     return g;
   });
   for (const ref of roots) ref.object[ref.key] = translate(ref.name);
-  result["proxy-groups"] = [...generated, ...restored];
+  if (chainLayout) {
+    // Allocate UI names after original aliases so no existing reference changes meaning.
+    const uiName = base => {
+      let name = base;
+      let suffix = 1;
+      while (used.has(name)) name = `${base} (${suffix++})`;
+      used.add(name);
+      return name;
+    };
+    const all = generated.find(g => g.name === "All");
+    const selectableNames = new Set(all.proxies);
+    const landingNames = landingNodes.map(p => p.name).filter(name => selectableNames.has(name));
+    const independentNames = independentNodes.map(p => p.name).filter(name => selectableNames.has(name));
+    if (!landingNames.length) {
+      throw new Error("Chain repair: node filters excluded every landing node; adjust filters or choose classic layout.");
+    }
+    const landing = {
+      name: uiName("落地"), type: "select",
+      // Explicit landing choice first; automatic switching remains opt-in via All.
+      proxies: landingNames
+    };
+    const independent = CHAIN_LAYOUT === "mixed" && independentNames.length ? [{
+      name: uiName("独立节点"), type: "select", proxies: independentNames
+    }] : [];
+    const mainGroup = generated.find(g => g.name === "main");
+    mainGroup.proxies = [landing.name, ...independent.map(g => g.name), ...mainGroup.proxies];
+    const globalGroup = generated.find(g => g.name === "GLOBAL");
+    if (globalGroup) globalGroup.proxies = ["main", landing.name,
+      ...globalGroup.proxies.filter(name => name !== "main" && name !== "info")];
+    // Show actual front controls, not a disconnected umbrella selector.
+    const frontNames = new Set(roots.map(ref => translate(ref.name)));
+    const front = restored.filter(g => frontNames.has(g.name)).map(g => ({ ...g, hidden: false }));
+    const dependencies = restored.filter(g => !frontNames.has(g.name));
+    const notices = nodes.filter(p => !isTransport(p) && !visited.has(p.name));
+    const noticeGroups = notices.length ? [{
+      name: uiName("订阅说明"), type: "select", hidden: true, proxies: notices.map(p => p.name)
+    }] : [];
+    result["proxy-groups"] = [...front, landing, ...independent, mainGroup,
+      ...generated.filter(g => g !== mainGroup), ...dependencies, ...noticeGroups];
+  } else {
+    result["proxy-groups"] = [...generated, ...restored];
+  }
   return result;
 }

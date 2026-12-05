@@ -25,6 +25,100 @@ const fixture = (name = '前置-机场') => ({ proxies: [node('HK-front'), node(
   'proxy-groups': [group(name, ['HK-front']), group('discard-unused', ['US-landing'])],
   rules: ['DOMAIN,example.invalid,DIRECT'] });
 const getGroup = (cfg, name) => cfg['proxy-groups'].find(g => g.name === name);
+const withMode = (input, mode) => run(fixedSource.replace('const CHAIN_LAYOUT = "mixed";',
+  `const CHAIN_LAYOUT = ${JSON.stringify(mode)};`), input);
+
+test('mixed layout orders real front selector, landing and independent exits', () => {
+  const input = fixture();
+  input['proxy-groups'][0].hidden = true;
+  input.proxies.push(node('JP-independent'), node('SG-independent', 'DIRECT'));
+  input.proxies.push({ name: '👉第一步先选前置', type: 'direct' });
+  const out = fixed(input);
+  assert.deepEqual(out['proxy-groups'].slice(0, 4).map(g => g.name),
+    ['前置-机场', '落地', '独立节点', 'main']);
+  assert.equal(getGroup(out, '前置-机场').hidden, false);
+  assert.deepEqual(getGroup(out, '落地').proxies, ['US-landing']);
+  assert.deepEqual(getGroup(out, '独立节点').proxies, ['JP-independent', 'SG-independent']);
+  assert.deepEqual(getGroup(out, 'URL Test - All').proxies,
+    ['US-landing', 'JP-independent', 'SG-independent']);
+  assert.equal(getGroup(out, 'HK'), undefined);
+  assert.equal(getGroup(out, '订阅说明').hidden, true);
+  assert.deepEqual(getGroup(out, '订阅说明').proxies, ['👉第一步先选前置']);
+  assert.deepEqual(out.proxies, input.proxies);
+  assert.equal(getGroup(out, 'main').proxies[0], '落地');
+  validate(out);
+});
+
+test('landing mode excludes independent exits without deleting their nodes', () => {
+  const input = fixture();
+  input.proxies.push(node('JP-independent'));
+  const out = withMode(input, 'landing');
+  assert.equal(getGroup(out, '独立节点'), undefined);
+  assert.deepEqual(getGroup(out, 'URL Test - All').proxies, ['US-landing']);
+  assert.deepEqual(out.proxies, input.proxies);
+  validate(out);
+});
+
+test('classic mode restores original generated grouping but preserves chain', () => {
+  const input = fixture();
+  const out = withMode(input, 'classic');
+  const baseline = old(input);
+  assert.deepEqual(out['proxy-groups'].slice(0, baseline['proxy-groups'].length), baseline['proxy-groups']);
+  assert.equal(getGroup(out, '落地'), undefined);
+  assert.deepEqual(getGroup(out, '前置-机场'), input['proxy-groups'][0]);
+  validate(out);
+});
+
+test('multiple independent chains retain separate operational front controls', () => {
+  const input = fixture();
+  input.proxies.push(node('JP-front'), node('EU-landing', 'second-front'));
+  input['proxy-groups'].push(group('second-front', ['JP-front']));
+  const out = fixed(input);
+  assert.deepEqual(out['proxy-groups'].slice(0, 3).map(g => g.name),
+    ['前置-机场', 'second-front', '落地']);
+  assert.deepEqual(getGroup(out, '落地').proxies, ['US-landing', 'EU-landing']);
+  assert.deepEqual(out.proxies, input.proxies);
+  validate(out);
+});
+
+test('multi-hop chain excludes intermediate hop from landing and auto-test', () => {
+  const input = fixture();
+  input.proxies.push(node('JP-middle', '前置-机场'));
+  input.proxies[1]['dialer-proxy'] = 'JP-middle';
+  const out = fixed(input);
+  assert.deepEqual(getGroup(out, '落地').proxies, ['US-landing']);
+  assert.deepEqual(getGroup(out, 'URL Test - All').proxies, ['US-landing']);
+  validate(out);
+});
+
+test('UI names cannot shadow existing front groups or nodes', () => {
+  const input = fixture('落地');
+  input.proxies.push(node('独立节点'));
+  const out = fixed(input);
+  assert.equal(getGroup(out, 'main').proxies[0], '落地 (1)');
+  assert.deepEqual(getGroup(out, '独立节点 (1)').proxies, ['独立节点']);
+  validate(out);
+});
+
+test('invalid layout value fails with actionable error', () => {
+  assert.throws(() => withMode(fixture(), 'typo'), /CHAIN_LAYOUT must/);
+});
+
+test('all three options leave an ordinary subscription unchanged', () => {
+  const input = fixture();
+  delete input.proxies[1]['dialer-proxy'];
+  for (const mode of ['mixed', 'landing', 'classic']) {
+    assert.deepEqual(withMode(input, mode), old(input));
+  }
+});
+
+test('filters cannot silently replace the landing choice with an independent exit', () => {
+  const input = fixture();
+  input.proxies.push(node('JP-independent'));
+  const filteredSource = fixedSource.replace('const CUSTOM_FILTER = /(?!)/;',
+    'const CUSTOM_FILTER = /US-landing/;');
+  assert.throws(() => run(filteredSource, input), /filters excluded every landing/);
+});
 
 // Independent check of static references and cycles in the resulting graph.
 function validate(cfg) {
@@ -54,7 +148,7 @@ test('baseline reproduces missing upstream group, repair retains it', () => {
   assert.equal(broken.proxies[1]['dialer-proxy'], '前置-机场');
   assert.equal(getGroup(broken, '前置-机场'), undefined);
   const out = fixed(input);
-  assert.deepEqual(getGroup(out, '前置-机场'), input['proxy-groups'][0]);
+  assert.deepEqual(getGroup(out, '前置-机场'), { ...input['proxy-groups'][0], hidden: false });
   assert.equal(getGroup(out, 'discard-unused'), undefined);
   assert.equal(out.proxies[1]['dialer-proxy'], '前置-机场');
   validate(out);
@@ -85,7 +179,7 @@ test('nested front groups retain types, selection order and health settings', ()
   validate(out);
 });
 
-for (const name of ['All', 'main', 'HK']) {
+for (const name of ['All', 'main', 'US']) {
   test(`collision with generated ${name} is aliased without creating a cycle`, () => {
     const out = fixed(fixture(name));
     assert.notEqual(out.proxies[1]['dialer-proxy'], name);
@@ -112,7 +206,8 @@ test('node-to-node chaining and DIRECT dialer remain valid', () => {
   for (const dialer of ['HK-front', 'DIRECT']) {
     const input = fixture();
     input.proxies[1]['dialer-proxy'] = dialer;
-    assert.deepEqual(fixed(input), old(input));
+    if (dialer === 'DIRECT') assert.deepEqual(fixed(input), old(input));
+    else assert.deepEqual(getGroup(fixed(input), '落地').proxies, ['US-landing']);
     validate(fixed(input));
   }
 });
